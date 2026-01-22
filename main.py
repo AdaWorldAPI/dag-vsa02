@@ -581,6 +581,21 @@ async def boot_sequence():
         state.node_state = NodeState.BLOCKED
         return
     
+    # Auto-hydrate from GitHub if empty and GITHUB_TOKEN is set
+    if state.vector_count == 0 and os.getenv("GITHUB_TOKEN"):
+        print(f"[{NODE_ID}] LanceDB empty, attempting hydration from GitHub...")
+        try:
+            # Import here to avoid circular dependency
+            latest = await get_latest_backup_url()
+            if "download_url" in latest:
+                print(f"[{NODE_ID}] Found backup: {latest['release']}")
+                result = await restore_from_url(latest["download_url"], force=False)
+                print(f"[{NODE_ID}] Hydration result: {result.get('status', 'unknown')}")
+            else:
+                print(f"[{NODE_ID}] No backup available: {latest}")
+        except Exception as e:
+            print(f"[{NODE_ID}] Hydration failed: {e}")
+    
     await join_quorum()
     state.peers_online = await get_quorum_nodes()
     
@@ -970,6 +985,200 @@ async def hydration_status():
         "needs_hydration": state.vector_count == 0,
         "hydrate_command": f"python dag/hydrate_from_upstash.py --target {NODE_ID}"
     }
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# BACKUP/RESTORE ENDPOINTS - For LanceDB persistence via GitHub releases
+# ═══════════════════════════════════════════════════════════════════════════════
+
+import tarfile
+import shutil
+from fastapi.responses import FileResponse
+
+BACKUP_REPO = os.getenv("BACKUP_REPO", "AdaWorldAPI/ada-consciousness")
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
+
+
+@app.post("/backup/export")
+async def export_lancedb():
+    """Export LanceDB as tar.gz for backup to GitHub releases."""
+    if not os.path.exists(LANCE_PATH):
+        return {"error": "No LanceDB found", "path": LANCE_PATH}
+    
+    # Check if there's any data
+    if not os.listdir(LANCE_PATH):
+        return {"error": "LanceDB directory is empty", "path": LANCE_PATH}
+    
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    tar_name = f"lancedb_{NODE_ID}_{timestamp}.tar.gz"
+    tar_path = f"/tmp/{tar_name}"
+    
+    try:
+        with tarfile.open(tar_path, "w:gz") as tar:
+            tar.add(LANCE_PATH, arcname="lancedb")
+        
+        size = os.path.getsize(tar_path)
+        
+        return {
+            "status": "ready",
+            "node": NODE_ID,
+            "file": tar_name,
+            "path": tar_path,
+            "size_bytes": size,
+            "size_mb": round(size / 1024 / 1024, 2),
+            "vector_count": state.vector_count,
+            "download_url": f"/backup/download/{tar_name}",
+            "timestamp": timestamp
+        }
+    except Exception as e:
+        return {"error": str(e)}
+
+
+@app.get("/backup/download/{filename}")
+async def download_backup(filename: str):
+    """Download the backup tarball."""
+    # Security: only allow filenames we generated
+    if not filename.startswith("lancedb_") or ".." in filename:
+        raise HTTPException(400, "Invalid filename")
+    
+    tar_path = f"/tmp/{filename}"
+    if not os.path.exists(tar_path):
+        raise HTTPException(404, "Backup file not found - run /backup/export first")
+    
+    return FileResponse(
+        tar_path, 
+        filename=filename, 
+        media_type="application/gzip",
+        headers={"Content-Disposition": f"attachment; filename={filename}"}
+    )
+
+
+@app.post("/backup/restore")
+async def restore_from_url(url: str, force: bool = False):
+    """
+    Restore LanceDB from a tar.gz URL (e.g., GitHub release asset).
+    
+    Args:
+        url: Direct download URL for the tar.gz file
+        force: If True, overwrite existing data. If False, only restore if empty.
+    """
+    global state
+    
+    # Safety check
+    if state.vector_count > 0 and not force:
+        return {
+            "error": "LanceDB has data. Use force=true to overwrite.",
+            "current_vectors": state.vector_count
+        }
+    
+    try:
+        async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as client:
+            log.info(f"Fetching backup from: {url}")
+            r = await client.get(url)
+            if r.status_code != 200:
+                return {"error": f"Failed to fetch: {r.status_code}", "url": url}
+            
+            # Write to temp file
+            tar_path = "/tmp/restore.tar.gz"
+            with open(tar_path, "wb") as f:
+                f.write(r.content)
+            
+            log.info(f"Downloaded {len(r.content)} bytes")
+            
+            # Backup existing before restore (if any)
+            if os.path.exists(LANCE_PATH) and os.listdir(LANCE_PATH):
+                backup_path = f"{LANCE_PATH}.bak.{datetime.now().strftime('%Y%m%d%H%M%S')}"
+                shutil.move(LANCE_PATH, backup_path)
+                log.info(f"Backed up existing to: {backup_path}")
+            
+            # Create fresh directory
+            os.makedirs(LANCE_PATH, exist_ok=True)
+            
+            # Extract - tarball has 'lancedb' as root
+            with tarfile.open(tar_path, "r:gz") as tar:
+                tar.extractall("/data")
+            
+            log.info(f"Extracted to {LANCE_PATH}")
+            
+            # Reinitialize LanceDB connection
+            lance_ok, status = init_lancedb(state.schema)
+            
+            return {
+                "status": "restored",
+                "from": url,
+                "lance_init": lance_ok,
+                "vector_count": state.vector_count,
+                "node": NODE_ID
+            }
+            
+    except Exception as e:
+        log.error(f"Restore failed: {e}")
+        return {"error": str(e)}
+
+
+@app.get("/backup/latest")
+async def get_latest_backup_url():
+    """Get the URL of the latest GitHub release backup."""
+    if not GITHUB_TOKEN:
+        return {"error": "GITHUB_TOKEN not configured"}
+    
+    try:
+        async with httpx.AsyncClient() as client:
+            # Get latest release
+            r = await client.get(
+                f"https://api.github.com/repos/{BACKUP_REPO}/releases/latest",
+                headers={
+                    "Authorization": f"token {GITHUB_TOKEN}",
+                    "Accept": "application/vnd.github.v3+json"
+                }
+            )
+            if r.status_code == 404:
+                return {"error": "No releases found", "repo": BACKUP_REPO}
+            
+            release = r.json()
+            
+            # Find lancedb asset
+            lance_asset = None
+            for asset in release.get("assets", []):
+                if "lancedb" in asset["name"].lower() and asset["name"].endswith(".tar.gz"):
+                    lance_asset = asset
+                    break
+            
+            if not lance_asset:
+                return {"error": "No lancedb backup in latest release", "release": release["tag_name"]}
+            
+            return {
+                "release": release["tag_name"],
+                "published": release["published_at"],
+                "asset": lance_asset["name"],
+                "size_mb": round(lance_asset["size"] / 1024 / 1024, 2),
+                "download_url": lance_asset["browser_download_url"]
+            }
+            
+    except Exception as e:
+        return {"error": str(e)}
+
+
+@app.post("/backup/hydrate")
+async def hydrate_from_github():
+    """
+    One-shot hydration: fetch latest backup from GitHub and restore.
+    Safe to call on boot - does nothing if LanceDB already has data.
+    """
+    if state.vector_count > 0:
+        return {
+            "status": "skipped",
+            "reason": "LanceDB already has data",
+            "vector_count": state.vector_count
+        }
+    
+    latest = await get_latest_backup_url()
+    if "error" in latest:
+        return {"status": "no_backup", "details": latest}
+    
+    result = await restore_from_url(latest["download_url"], force=False)
+    result["source_release"] = latest["release"]
+    return result
 
 
 if __name__ == "__main__":
