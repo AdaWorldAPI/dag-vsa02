@@ -1,17 +1,10 @@
-FROM python:3.11-slim
+FROM rust:1-slim-bookworm AS builder
 WORKDIR /app
+COPY . .
+RUN cargo build --release
 
-# Install requirements
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-
-# Create data directory for LanceDB persistence
-RUN mkdir -p /data/lancedb
-
-# Copy application
-COPY main.py .
-COPY entrypoint.sh .
-RUN chmod +x entrypoint.sh
-
-# Entrypoint handles hydration before starting
-ENTRYPOINT ["./entrypoint.sh"]
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /app/target/release/dag-vsa02 /usr/local/bin/server
+EXPOSE 8080
+CMD ["server"]
